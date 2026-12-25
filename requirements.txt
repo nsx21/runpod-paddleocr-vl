@@ -1,4 +1,5 @@
 runpod>=1.9.0
-paddleocr[doc-parser]>=3.6.0,<3.8
+paddleocr[doc-parser]==3.8.0
+paddlex[ocr]==3.8.0
 pillow>=10.0.0
 requests>=2.31.0

@@ -3,7 +3,9 @@ import json
 import base64
 import tempfile
 import logging
-import traceback
+import time
+import faulthandler
+from importlib.metadata import version
 from urllib.parse import urlparse
 
 import runpod
@@ -12,18 +14,12 @@ import requests
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("paddleocr-handler")
 
-PIPELINE_VERSION = os.environ.get("PIPELINE_VERSION", "v1.6")
+PIPELINE_VERSION = os.environ.get("PIPELINE_VERSION", "v1.8")
 DEFAULT_TASKS = os.environ.get("DEFAULT_TASKS", "auto")
 OUTPUT_FORMAT = os.environ.get("OUTPUT_FORMAT", "json")
-HF_TOKEN = os.environ.get("HF_TOKEN", None)
 MODEL_CACHE_DIR = os.environ.get("MODEL_CACHE_DIR", None)
 
 pipeline = None
-
-_REMOTE_URL_HEADERS = {}
-if HF_TOKEN:
-    _REMOTE_URL_HEADERS["Authorization"] = f"Bearer {HF_TOKEN}"
-
 
 def _safe_int(val, default):
     try:
@@ -47,8 +43,8 @@ def download_file(url, dest_path=None):
         created = True
 
     try:
-        logger.info("Downloading %s -> %s", url, dest_path)
-        resp = requests.get(url, headers=_REMOTE_URL_HEADERS, stream=True, timeout=300)
+        logger.info("Downloading input")
+        resp = requests.get(url, headers={}, stream=True, timeout=300)
         resp.raise_for_status()
         with open(dest_path, "wb") as f:
             for chunk in resp.iter_content(chunk_size=8192):
@@ -63,10 +59,10 @@ def download_file(url, dest_path=None):
         raise
 
 
-def save_base64_to_file(b64_data):
+def save_base64_to_file(b64_data, source_type):
     if "," in b64_data:
         b64_data = b64_data.split(",", 1)[1]
-    fd, path = tempfile.mkstemp(suffix=".png")
+    fd, path = tempfile.mkstemp(suffix=".pdf" if source_type == "pdf" else ".png")
     os.close(fd)
     try:
         with open(path, "wb") as f:
@@ -125,11 +121,9 @@ def prepare_file(source_type, source_value):
     if is_url(source_value):
         return download_file(source_value)
     elif is_base64(source_value):
-        return save_base64_to_file(source_value)
+        return save_base64_to_file(source_value, source_type)
     else:
-        if os.path.exists(source_value):
-            return source_value
-        raise FileNotFoundError(f"Input path does not exist: {source_value}")
+        raise ValueError("Use a URL or Base64 input.")
 
 
 def parse_tasks(tasks_str):
@@ -161,14 +155,52 @@ def parse_tasks(tasks_str):
     return kwargs
 
 
+# 시간이 오래 걸릴 때 Python 호출 위치를 남깁니다. 작업을 중단하지 않습니다.
+def trace_pages(path, tokens, options):
+    import paddle
+    started = time.monotonic()
+    logger.info("predict start max_new_tokens=%s", tokens)
+    faulthandler.dump_traceback_later(120, repeat=True)
+    try:
+        # predict_iter는 한 페이지가 끝날 때마다 결과를 돌려줍니다.
+        output = pipeline.predict_iter(path, max_new_tokens=tokens, **options)
+        previous = started
+        for number, page in enumerate(output, start=1):
+            now = time.monotonic()
+            memory = paddle.device.cuda.memory_allocated() / (1024 * 1024)
+            logger.info("page=%d elapsed=%.2fs total=%.2fs allocated=%.0fMiB",
+                        number, now - previous, now - started, memory)
+            yield page
+            previous = time.monotonic()
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+
+
 def initialize_pipeline():
     global pipeline
     try:
         from paddleocr import PaddleOCRVL
+        from paddlex.inference import load_pipeline_config
 
         logger.info("Initializing PaddleOCRVL (version=%s, cache_dir=%s)",
                      PIPELINE_VERSION, MODEL_CACHE_DIR or "default")
-        pipeline = PaddleOCRVL(pipeline_version=PIPELINE_VERSION)
+        import paddle
+        if PIPELINE_VERSION != "v1.8":
+            raise ValueError("Set PIPELINE_VERSION=v1.8 for this branch")
+        logger.info("paddle=%s paddleocr=%s paddlex=%s GPU=%s capability=%s",
+                    paddle.__version__, version("paddleocr"), version("paddlex"),
+                    paddle.device.cuda.get_device_name(), paddle.device.cuda.get_device_capability())
+        # 1.6에서 검증한 512 토큰 설정을 유지하고, 페이지를 순서대로 처리합니다.
+        config = load_pipeline_config("PaddleOCR-VL-1.8")
+        # 여러 페이지가 한꺼번에 처리되면 첫 결과가 늦어집니다. 문서와 레이아웃은 한 장씩 처리합니다.
+        config["batch_size"] = 1
+        config["SubModules"]["LayoutDetection"]["batch_size"] = 1
+        pipeline = PaddleOCRVL(
+            pipeline_version=PIPELINE_VERSION,
+            device="gpu:0",
+            paddlex_config=config,
+            use_queues=False,
+        )
 
         warmup_path = os.path.join(tempfile.gettempdir(), "_warmup.png")
         if not os.path.exists(warmup_path):
@@ -185,7 +217,7 @@ def initialize_pipeline():
                 pipeline.predict(warmup_path, max_new_tokens=16)
                 logger.info("Warmup inference completed")
             except Exception:
-                logger.info("Warmup skipped (expected on first run)")
+                logger.exception("Warmup failed")
 
         logger.info("Pipeline initialized successfully")
     except Exception as e:
@@ -231,11 +263,9 @@ def handler(job):
             temp_files.append(local_path)
 
             logger.info("Predicting on %s", local_path)
-            output = pipeline.predict(
-                local_path,
-                max_new_tokens=max_new_tokens,
-                **task_kwargs,
-            )
+            output = trace_pages(local_path, max_new_tokens, task_kwargs)
+            # 원본 Base64를 응답에 반복해 넣으면 용량이 커집니다.
+            source_val = None
             page_results = []
 
             for res in output:
@@ -259,6 +289,8 @@ def handler(job):
                 entry["source_type"] = source_type
                 page_results.append(entry)
 
+            if not page_results:
+                raise RuntimeError("No OCR pages returned")
             all_results.append({"source": source_val, "pages": page_results})
 
         runpod.serverless.progress_update(job, "Processing complete")
@@ -271,8 +303,8 @@ def handler(job):
         }
 
     except Exception as e:
-        logger.error("Job %s failed: %s", job_id, traceback.format_exc())
-        return {"error": str(e), "traceback": traceback.format_exc()}
+        logger.exception("Job %s failed", job_id)
+        return {"error": type(e).__name__}
 
     finally:
         for f in temp_files:

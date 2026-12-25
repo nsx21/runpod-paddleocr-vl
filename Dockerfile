@@ -17,8 +17,9 @@ RUN pip install --no-cache-dir --upgrade pip setuptools wheel \
         paddlepaddle-gpu==3.3.1 \
     && rm -rf /root/.cache/pip
 
-COPY handler.py .
-ENV PIPELINE_VERSION=v1.6
+RUN python -m pip check && python -m pip freeze > /app/requirements.resolved.txt
+COPY handler.py pod_check.py .
+ENV PIPELINE_VERSION=v1.8
 ENV DEFAULT_TASKS=auto
 ENV OUTPUT_FORMAT=json
 ENV MAX_NEW_TOKENS=512
